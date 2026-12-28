@@ -216,12 +216,14 @@ export function fetchMobileWebBundlePackStream(args: MobileWebBundlePackFetchArg
     let stallTimer: ReturnType<typeof setTimeout> | null = null
     let unsubscribeStream: (() => void) | null = null
     let unsubscribeState: (() => void) | null = null
+    const unpackAbort = new AbortController()
 
     const cleanup = (): void => {
       if (stallTimer !== null) {
         clearTimeout(stallTimer)
         stallTimer = null
       }
+      unpackAbort.abort()
       signal?.removeEventListener('abort', onCallerAbort)
       unsubscribeState?.()
       unsubscribeState = null
@@ -249,15 +251,14 @@ export function fetchMobileWebBundlePackStream(args: MobileWebBundlePackFetchArg
       if (settled) {
         return
       }
-      stallTimer = setTimeout(
-        () =>
-          finishError(
-            markRpcDeliveryUnknown(
-              new Error(`mobile web bundle pack stream stalled: no frame arrived in ${stallMs}ms`)
-            )
-          ),
-        stallMs
-      )
+      stallTimer = setTimeout(() => {
+        const message = `mobile web bundle pack stream stalled: no frame arrived in ${stallMs}ms`
+        finishError(
+          !receivedAnyFrame && client.getState() === 'connected'
+            ? new PackStreamFallbackError(message)
+            : markRpcDeliveryUnknown(new Error(message))
+        )
+      }, stallMs)
     }
     const onCallerAbort = (): void =>
       finishError(new MobileWebBundleFetchError('fetch-stopped', 'mobile web bundle fetch aborted'))
@@ -271,11 +272,14 @@ export function fetchMobileWebBundlePackStream(args: MobileWebBundlePackFetchArg
     const scheduleAssetVerify = (record: MobileWebBundlePackRecord): void => {
       const entry = validatePackRecordEntry(record, entryByPath, pendingPaths)
       const task = (async () => {
-        const release = await unpackSlots.acquire(0).catch(() => null)
-        if (release === null || settled) {
+        const release = await unpackSlots.acquire(0, unpackAbort.signal).catch(() => null)
+        if (release === null) {
           return
         }
         try {
+          if (settled) {
+            return
+          }
           const verified = await verifyPackedRecordAsset(entry, record, native)
           if (!settled) {
             args.onAssetVerified(entry, verified)

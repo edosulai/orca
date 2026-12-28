@@ -1,4 +1,3 @@
-import { WsInboundMessageQueue } from '../../../../src/shared/network/websocket/ws-inbound-message-queue'
 import {
   createPairedE2EEClientHandshake,
   PairedE2EEDowngradeError,
@@ -210,12 +209,47 @@ function createLegacyFraming(args: Parameters<typeof createDirectSocketFraming>[
     })
   }
 
-  // Keep binary and text frames strictly FIFO even when binary decoding is async (e.g. Blob).
-  const inbound = new WsInboundMessageQueue(processInbound, (error) => {
-    if (!disposed) {
-      events.onProtocolError(error instanceof Error ? error : new Error(String(error)))
+  // Keep binary and text frames FIFO when binary decoding is async (Blob) without delaying sync frames.
+  let pendingQueue: unknown[] | null = null
+
+  const drainQueue = (pending: Promise<void>): void => {
+    void pending
+      .catch((error: unknown) => {
+        if (!disposed) {
+          events.onProtocolError(error instanceof Error ? error : new Error(String(error)))
+        }
+      })
+      .finally(() => {
+        if (disposed || !pendingQueue) {
+          pendingQueue = null
+          return
+        }
+        while (pendingQueue.length > 0 && !disposed) {
+          const next = pendingQueue.shift()
+          const nextPending = processInbound(next)
+          if (nextPending) {
+            drainQueue(nextPending)
+            return
+          }
+        }
+        pendingQueue = null
+      })
+  }
+
+  const handleInbound = (raw: unknown): void => {
+    if (disposed) {
+      return
     }
-  })
+    if (pendingQueue) {
+      pendingQueue.push(raw)
+      return
+    }
+    const pending = processInbound(raw)
+    if (pending) {
+      pendingQueue = []
+      drainQueue(pending)
+    }
+  }
 
   return {
     start: () => {
@@ -223,11 +257,11 @@ function createLegacyFraming(args: Parameters<typeof createDirectSocketFraming>[
       args.emitLog('info', 'Sent e2ee_hello', 'Awaiting server e2ee_ready')
       keyed = true
     },
-    handleInbound: (raw: unknown) => void inbound.enqueue(raw),
+    handleInbound,
     sendText,
     dispose: () => {
       disposed = true
-      inbound.dispose()
+      pendingQueue = null
     }
   }
 }

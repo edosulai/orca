@@ -382,4 +382,32 @@ describe('fetchMobileWebBundle', () => {
     expect(new TextDecoder().decode(fetched.assets.get('index.html'))).toBe('fallback')
     expect(host.calls.some((c) => c.method === 'mobileWeb.bundle.chunk')).toBe(true)
   })
+
+  it('falls back to range/chunk reads when a live packStream stalls before frame 0', async () => {
+    vi.useFakeTimers()
+    try {
+      const host = bundleHost(
+        { 'index.html': 'slow-link' },
+        {
+          intercept: (call) =>
+            call.method === 'mobileWeb.bundle.manifest'
+              ? {
+                  manifest: host.manifest,
+                  chunkBytes: 4,
+                  packFrameBytes: MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES
+                }
+              : undefined
+        }
+      )
+      host.client.subscribe = vi.fn(() => () => {})
+
+      const pending = fetchMobileWebBundle({ client: host.client })
+      await vi.advanceTimersByTimeAsync(31_000)
+      const fetched = await pending
+      expect(new TextDecoder().decode(fetched.assets.get('index.html'))).toBe('slow-link')
+      expect(host.calls.some((c) => c.method === 'mobileWeb.bundle.chunk')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

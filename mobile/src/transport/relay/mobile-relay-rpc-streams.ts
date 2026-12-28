@@ -1,5 +1,12 @@
 // The phone's relay streams: the shared stream core, plus the terminal and screencast frames that
 // arrive as binary and are routed by the stream ids their opener replies name.
+import { MOBILE_WEB_BUNDLE_PACK_STREAM_METHOD } from '../../../../src/shared/mobile-web-bundle/bundle-rpc-contract'
+import {
+  decodeMobileWebBundlePackFrame,
+  isMobileWebBundlePackFrameKind,
+  readPackStreamIdParam,
+  type MobileWebBundlePackFrame
+} from '../../../../src/shared/mobile-web-bundle/pack-stream-protocol'
 import { decodeBrowserScreencastFrame } from '../../browser/screencast/browser-screencast-protocol'
 import {
   handleTerminalBinaryFrame,
@@ -30,6 +37,11 @@ type StreamManagerOptions = {
 export class MobileRelayRpcStreams {
   private readonly core: RelayRpcStreams<RpcEnvelopeFields>
   private readonly binaryListeners = new Map<string, BinaryFrameListener>()
+  private readonly packStreamIds = new Map<string, number>()
+  private readonly packStreamListeners = new Map<
+    number,
+    (frame: MobileWebBundlePackFrame) => void
+  >()
   private readonly terminalStreamIds = new Map<string, Set<number>>()
   private readonly terminalListeners = new Map<number, (result: unknown) => void>()
   private readonly terminalSnapshots = new Map<number, TerminalSnapshotState>()
@@ -65,6 +77,11 @@ export class MobileRelayRpcStreams {
         }
         this.terminalStreamIds.delete(id)
         this.binaryListeners.delete(id)
+        const packStreamId = this.packStreamIds.get(id)
+        if (packStreamId !== undefined) {
+          this.packStreamIds.delete(id)
+          this.packStreamListeners.delete(packStreamId)
+        }
         if (this.activeBrowserStreamId === id) {
           this.activeBrowserStreamId = null
         }
@@ -87,6 +104,13 @@ export class MobileRelayRpcStreams {
     if (subscribeOptions?.onBinaryFrame) {
       this.binaryListeners.set(id, subscribeOptions.onBinaryFrame)
     }
+    if (method === MOBILE_WEB_BUNDLE_PACK_STREAM_METHOD && subscribeOptions?.onPackStreamFrame) {
+      const streamId = readPackStreamIdParam(params)
+      if (streamId !== null) {
+        this.packStreamIds.set(id, streamId)
+        this.packStreamListeners.set(streamId, subscribeOptions.onPackStreamFrame)
+      }
+    }
     return release
   }
 
@@ -99,6 +123,13 @@ export class MobileRelayRpcStreams {
   }
 
   handleBinary(bytes: Uint8Array): void {
+    if (isMobileWebBundlePackFrameKind(bytes)) {
+      const packFrame = decodeMobileWebBundlePackFrame(bytes)
+      if (packFrame) {
+        this.packStreamListeners.get(packFrame.streamId)?.(packFrame)
+      }
+      return
+    }
     const browserFrame = decodeBrowserScreencastFrame(bytes)
     const browserListener =
       this.activeBrowserStreamId === null
@@ -117,6 +148,8 @@ export class MobileRelayRpcStreams {
 
   clear(): void {
     this.core.clear()
+    this.packStreamIds.clear()
+    this.packStreamListeners.clear()
     this.unreadableTerminalFrames.clear()
   }
 }

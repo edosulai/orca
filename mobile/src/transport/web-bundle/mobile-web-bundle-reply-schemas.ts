@@ -1,6 +1,7 @@
 import * as z from 'zod'
 import {
   MOBILE_WEB_BUNDLE_CHUNK_BYTES,
+  MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES,
   MOBILE_WEB_BUNDLE_RANGE_BYTES,
   MOBILE_WEB_BUNDLE_RANGE_MAX_DATA_BASE64_LENGTH
 } from '../../../../src/shared/mobile-web-bundle/bundle-rpc-contract'
@@ -101,6 +102,14 @@ export const MobileWebBundleManifestReplySchema = z.looseObject({
     .int()
     .positive()
     .max(MOBILE_WEB_BUNDLE_RANGE_BYTES)
+    .optional()
+    .catch(undefined),
+  // Absent on hosts without binary pack stream support; falls back to range/chunk reads.
+  packFrameBytes: z
+    .number()
+    .int()
+    .positive()
+    .max(MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES)
     .optional()
     .catch(undefined)
 })

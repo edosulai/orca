@@ -1,6 +1,16 @@
 import { sha256 } from '@noble/hashes/sha256'
 import { describe, expect, it, vi } from 'vitest'
+import {
+  MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES,
+  MOBILE_WEB_BUNDLE_PACK_STREAM_METHOD
+} from '../../../../src/shared/mobile-web-bundle/bundle-rpc-contract'
 import { computeMobileWebBundleId } from '../../../../src/shared/mobile-web-bundle/manifest-contract'
+import {
+  decodeMobileWebBundlePackFrame,
+  encodeMobileWebBundlePackFrame,
+  encodeMobileWebBundlePackRecordHeader,
+  MobileWebBundlePackEncoding
+} from '../../../../src/shared/mobile-web-bundle/pack-stream-protocol'
 import { createFakeGenerationFileSystem } from '../../mobile-web-shell/generations/generation-file-system-fake'
 import { createGenerationStore } from '../../mobile-web-shell/generations/generation-store'
 import { deriveHostCacheKey } from '../../mobile-web-shell/generations/host-cache-key'
@@ -189,5 +199,112 @@ describe('fetchMobileWebBundle', () => {
       'mobileWeb.bundle.manifest',
       'b.txt'
     ])
+  })
+
+  it('unpacks assets streamed across arbitrary mid-header and mid-payload binary frames', async () => {
+    const files: Record<string, string> = {
+      'index.html': 'hello packed world',
+      'app.js': 'console.log(1234567890)'
+    }
+    const host = bundleHost(files, {
+      intercept: (call) =>
+        call.method === 'mobileWeb.bundle.manifest'
+          ? {
+              manifest: host.manifest,
+              chunkBytes: 4,
+              packFrameBytes: MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES
+            }
+          : undefined
+    })
+
+    host.client.subscribe = vi.fn((method, params, onData, options) => {
+      expect(method).toBe(MOBILE_WEB_BUNDLE_PACK_STREAM_METHOD)
+      const streamId = Number(paramField(params, 'streamId'))
+      const rawPaths = paramField(params, 'paths')
+      const paths = Array.isArray(rawPaths) ? rawPaths.map(String) : []
+      queueMicrotask(() => {
+        onData({
+          type: 'start',
+          streamId,
+          buildId: host.manifest.buildId,
+          assetCount: paths.length
+        })
+        const parts: Uint8Array[] = []
+        for (const path of paths) {
+          const raw = bytesOf(files[path] ?? '')
+          parts.push(
+            encodeMobileWebBundlePackRecordHeader({
+              path,
+              encoding: MobileWebBundlePackEncoding.Identity,
+              rawByteLength: raw.byteLength,
+              wireByteLength: raw.byteLength
+            }),
+            raw
+          )
+        }
+        const total = parts.reduce((sum, p) => sum + p.byteLength, 0)
+        const blob = new Uint8Array(total)
+        let offset = 0
+        for (const p of parts) {
+          blob.set(p, offset)
+          offset += p.byteLength
+        }
+        // Slice at 7-byte boundaries so record headers and bodies both split across frames.
+        let seq = 0
+        for (let i = 0; i < blob.byteLength; i += 7) {
+          const encoded = encodeMobileWebBundlePackFrame({
+            streamId,
+            seq,
+            payload: blob.subarray(i, i + 7)
+          })
+          options?.onPackStreamFrame?.(decodeMobileWebBundlePackFrame(encoded)!)
+          seq += 1
+        }
+        onData({
+          type: 'end',
+          streamId,
+          assetCount: paths.length,
+          totalFrames: seq,
+          totalWireBytes: blob.byteLength
+        })
+      })
+      return () => {}
+    })
+
+    const fetched = await fetchMobileWebBundle({ client: host.client })
+    expect(new TextDecoder().decode(fetched.assets.get('index.html'))).toBe(files['index.html'])
+    expect(new TextDecoder().decode(fetched.assets.get('app.js'))).toBe(files['app.js'])
+    // Only the manifest RPC ran; zero per-asset chunk/range RPCs were needed.
+    expect(host.calls.map((c) => c.method)).toEqual(['mobileWeb.bundle.manifest'])
+  })
+
+  it('falls back to range/chunk reads when host refuses packStream as method_not_found', async () => {
+    const host = bundleHost(
+      { 'index.html': 'fallback' },
+      {
+        intercept: (call) =>
+          call.method === 'mobileWeb.bundle.manifest'
+            ? {
+                manifest: host.manifest,
+                chunkBytes: 4,
+                packFrameBytes: MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES
+              }
+            : undefined
+      }
+    )
+    host.client.subscribe = vi.fn((_method, _params, onData) => {
+      queueMicrotask(() => {
+        onData({
+          type: 'error',
+          message: 'method_not_found',
+          error: { code: 'method_not_found', message: 'method_not_found' }
+        })
+      })
+      return () => {}
+    })
+
+    const fetched = await fetchMobileWebBundle({ client: host.client })
+    expect(new TextDecoder().decode(fetched.assets.get('index.html'))).toBe('fallback')
+    expect(host.calls.some((c) => c.method === 'mobileWeb.bundle.chunk')).toBe(true)
   })
 })

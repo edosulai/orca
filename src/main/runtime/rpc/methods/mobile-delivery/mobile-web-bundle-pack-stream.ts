@@ -123,19 +123,12 @@ async function readPackedAssetWire(
   return { encoding: MobileWebBundlePackEncoding.Identity, bytes: raw }
 }
 
-export async function runMobileWebBundlePackStream(args: {
-  bundle: BundledMobileWebBundle
+function resolvePackStreamAssets(
+  bundle: BundledMobileWebBundle,
   params: MobileWebBundlePackStreamParams
-  ctx: RpcContext
-  emit: (data: unknown) => void
-}): Promise<void> {
-  const { bundle, params, ctx, emit } = args
+): MobileWebBundleAsset[] {
   if (params.buildId !== bundle.manifest.buildId) {
     throw bundleError('mobile_web_bundle_build_changed')
-  }
-  const sendBinary = ctx.sendBinary
-  if (!sendBinary) {
-    throw bundleError('mobile_web_bundle_unavailable')
   }
   const assetByPath = new Map(bundle.manifest.assets.map((asset) => [asset.path, asset]))
   const assets: MobileWebBundleAsset[] = []
@@ -146,15 +139,24 @@ export async function runMobileWebBundlePackStream(args: {
     }
     assets.push(asset)
   }
+  return assets
+}
 
-  const bucket = mobileWebBundleReadBucket(ctx)
-  const release = acquireMobileWebBundleReadSlot(bucket)
-  if (!release) {
-    throw bundleError('mobile_web_bundle_read_limited')
+export async function runMobileWebBundlePackStream(args: {
+  loadBundle: () => Promise<BundledMobileWebBundle>
+  params: MobileWebBundlePackStreamParams
+  ctx: RpcContext
+  emit: (data: unknown) => void
+}): Promise<void> {
+  const { loadBundle, params, ctx, emit } = args
+  const sendBinary = ctx.sendBinary
+  if (!sendBinary) {
+    throw bundleError('mobile_web_bundle_unavailable')
   }
 
+  const bucket = mobileWebBundleReadBucket(ctx)
   const key = streamRegistryKey(bucket, params.streamId)
-  // Cancel any stale stream sharing the same id on this bucket.
+  // Register before loading the bundle so an early cancel stops the stream before it starts.
   activePackStreams.get(key)?.abort()
   const controller = new AbortController()
   activePackStreams.set(key, controller)
@@ -165,46 +167,59 @@ export async function runMobileWebBundlePackStream(args: {
     ctx.signal?.addEventListener('abort', onDisconnect, { once: true })
   }
 
-  const frameBuffer = new Uint8Array(MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES)
-  let buffered = 0
-  let seq = 0
-  let totalWireBytes = 0
-
-  const flushFrame = async (): Promise<void> => {
-    if (buffered === 0) {
-      return
-    }
-    const payload = frameBuffer.subarray(0, buffered)
-    const encoded = encodeMobileWebBundlePackFrame({
-      streamId: params.streamId,
-      seq,
-      payload
-    })
-    seq += 1
-    totalWireBytes += buffered
-    buffered = 0
-    await sendFrameWithBackpressure(sendBinary, encoded, controller.signal)
-  }
-
-  const appendBytes = async (chunk: Uint8Array): Promise<void> => {
-    let offset = 0
-    while (offset < chunk.byteLength) {
-      if (controller.signal.aborted) {
-        throw new Error('client_disconnected')
-      }
-      const space = frameBuffer.byteLength - buffered
-      const take = Math.min(space, chunk.byteLength - offset)
-      frameBuffer.set(chunk.subarray(offset, offset + take), buffered)
-      buffered += take
-      offset += take
-      if (buffered === frameBuffer.byteLength) {
-        await flushFrame()
-      }
-    }
-  }
-
-  let currentPath = assets[0]?.path ?? ''
+  let release: (() => void) | null = null
+  let currentPath = ''
   try {
+    const bundle = await loadBundle()
+    if (controller.signal.aborted) {
+      throw new Error('client_disconnected')
+    }
+    const assets = resolvePackStreamAssets(bundle, params)
+
+    release = acquireMobileWebBundleReadSlot(bucket)
+    if (!release) {
+      throw bundleError('mobile_web_bundle_read_limited')
+    }
+
+    const frameBuffer = new Uint8Array(MOBILE_WEB_BUNDLE_PACK_FRAME_BYTES)
+    let buffered = 0
+    let seq = 0
+    let totalWireBytes = 0
+
+    const flushFrame = async (): Promise<void> => {
+      if (buffered === 0) {
+        return
+      }
+      const payload = frameBuffer.subarray(0, buffered)
+      const encoded = encodeMobileWebBundlePackFrame({
+        streamId: params.streamId,
+        seq,
+        payload
+      })
+      seq += 1
+      totalWireBytes += buffered
+      buffered = 0
+      await sendFrameWithBackpressure(sendBinary, encoded, controller.signal)
+    }
+
+    const appendBytes = async (chunk: Uint8Array): Promise<void> => {
+      let offset = 0
+      while (offset < chunk.byteLength) {
+        if (controller.signal.aborted) {
+          throw new Error('client_disconnected')
+        }
+        const space = frameBuffer.byteLength - buffered
+        const take = Math.min(space, chunk.byteLength - offset)
+        frameBuffer.set(chunk.subarray(offset, offset + take), buffered)
+        buffered += take
+        offset += take
+        if (buffered === frameBuffer.byteLength) {
+          await flushFrame()
+        }
+      }
+    }
+
+    currentPath = assets[0]?.path ?? ''
     if (controller.signal.aborted) {
       throw new Error('client_disconnected')
     }
@@ -256,6 +271,6 @@ export async function runMobileWebBundlePackStream(args: {
     if (activePackStreams.get(key) === controller) {
       activePackStreams.delete(key)
     }
-    release()
+    release?.()
   }
 }

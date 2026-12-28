@@ -258,6 +258,7 @@ export async function fetchMobileWebBundle(args: {
       entries,
       signal: args.signal,
       connection,
+      streamLength: reader.streamLength,
       getReceivedBytes: () => receivedBytes,
       setReceivedBytes: (next) => {
         receivedBytes = Math.min(downloadBytes, next)
@@ -335,6 +336,7 @@ async function tryDownloadEntriesViaPackStream(args: {
   entries: readonly MobileWebBundleAssetRead[]
   signal?: AbortSignal
   connection: ConnectionReads
+  streamLength: (entry: MobileWebBundleAssetRead) => number
   getReceivedBytes: () => number
   setReceivedBytes: (next: number) => void
   onAssetVerified: (entry: MobileWebBundleAssetRead, verified: Uint8Array) => void
@@ -342,7 +344,21 @@ async function tryDownloadEntriesViaPackStream(args: {
   if (args.opened.packFrameBytes === undefined || typeof args.client.subscribe !== 'function') {
     return false
   }
+  const release = await args.connection.slots.acquire(0, args.signal).catch(() => {
+    throwIfCallerAborted(args.signal)
+    return null
+  })
+  if (release === null) {
+    return false
+  }
   const bytesBefore = args.getReceivedBytes()
+  const expectedBytes = args.entries.reduce((sum, entry) => sum + args.streamLength(entry), 0)
+  let frameBytes = 0
+  let verifiedBytes = 0
+  const syncProgressBytes = (): void => {
+    const advanced = Math.min(expectedBytes, Math.max(verifiedBytes, frameBytes))
+    args.setReceivedBytes(bytesBefore + advanced)
+  }
   try {
     await fetchMobileWebBundlePackStream({
       client: args.client,
@@ -353,9 +369,17 @@ async function tryDownloadEntriesViaPackStream(args: {
       onActivity: () => {
         args.connection.lastWindowAt = Date.now()
       },
-      onFrameBytes: (bytes) => args.setReceivedBytes(args.getReceivedBytes() + bytes),
-      onAssetVerified: args.onAssetVerified
+      onFrameBytes: (bytes) => {
+        frameBytes += bytes
+        syncProgressBytes()
+      },
+      onAssetVerified: (entry, verified) => {
+        verifiedBytes += args.streamLength(entry)
+        syncProgressBytes()
+        args.onAssetVerified(entry, verified)
+      }
     })
+    args.setReceivedBytes(bytesBefore + expectedBytes)
     return true
   } catch (error) {
     if (!isPackStreamFallbackError(error)) {
@@ -363,6 +387,8 @@ async function tryDownloadEntriesViaPackStream(args: {
     }
     args.setReceivedBytes(bytesBefore)
     return false
+  } finally {
+    release()
   }
 }
 

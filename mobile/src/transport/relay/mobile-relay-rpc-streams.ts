@@ -59,7 +59,11 @@ export class MobileRelayRpcStreams {
           : null
       },
       onOpenerResult: (id, stream, { streamId }) => {
-        if (typeof streamId === 'number' && stream.listener) {
+        if (
+          stream.method === 'terminal.subscribe' &&
+          typeof streamId === 'number' &&
+          stream.listener
+        ) {
           const ids = this.terminalStreamIds.get(id) ?? new Set<number>()
           ids.add(streamId)
           this.terminalStreamIds.set(id, ids)

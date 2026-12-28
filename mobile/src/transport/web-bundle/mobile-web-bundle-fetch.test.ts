@@ -11,9 +11,14 @@ import {
   encodeMobileWebBundlePackRecordHeader,
   MobileWebBundlePackEncoding
 } from '../../../../src/shared/mobile-web-bundle/pack-stream-protocol'
+import {
+  encodeTerminalStreamFrame,
+  TerminalStreamOpcode
+} from '../../../../src/shared/terminal/stream/terminal-stream-protocol'
 import { createFakeGenerationFileSystem } from '../../mobile-web-shell/generations/generation-file-system-fake'
 import { createGenerationStore } from '../../mobile-web-shell/generations/generation-store'
 import { deriveHostCacheKey } from '../../mobile-web-shell/generations/host-cache-key'
+import { MobileRelayRpcStreams } from '../relay/mobile-relay-rpc-streams'
 import { fetchMobileWebBundle } from './mobile-web-bundle-fetch'
 import { MobileWebBundleFetchError } from './mobile-web-bundle-fetch-refusal'
 
@@ -271,11 +276,81 @@ describe('fetchMobileWebBundle', () => {
       return () => {}
     })
 
-    const fetched = await fetchMobileWebBundle({ client: host.client })
+    const progressEvents: { receivedBytes: number; totalBytes: number }[] = []
+    const fetched = await fetchMobileWebBundle({
+      client: host.client,
+      onProgress: (p) =>
+        progressEvents.push({ receivedBytes: p.receivedBytes, totalBytes: p.totalBytes })
+    })
     expect(new TextDecoder().decode(fetched.assets.get('index.html'))).toBe(files['index.html'])
     expect(new TextDecoder().decode(fetched.assets.get('app.js'))).toBe(files['app.js'])
+    expect(progressEvents.at(-1)).toEqual({
+      receivedBytes: host.manifest.totalBytes,
+      totalBytes: host.manifest.totalBytes
+    })
     // Only the manifest RPC ran; zero per-asset chunk/range RPCs were needed.
     expect(host.calls.map((c) => c.method)).toEqual(['mobileWeb.bundle.manifest'])
+  })
+
+  it('does not overwrite or remove an active relay terminal listener sharing pack streamId 1', async () => {
+    let nextId = 0
+    const sent: { id: string; method: string }[] = []
+    const streams = new MobileRelayRpcStreams({
+      nextId: () => String(++nextId),
+      sendFrame: (frame) => {
+        sent.push({ id: frame.id, method: frame.method })
+        return true
+      },
+      waitForConnected: async () => {}
+    })
+
+    const terminalEvents: unknown[] = []
+    streams.subscribe('terminal.subscribe', { terminalId: 'term-1' }, (e) => terminalEvents.push(e))
+    await Promise.resolve()
+    const termReqId = sent[0]!.id
+    streams.handleResponse({
+      id: termReqId,
+      ok: true,
+      streaming: true,
+      result: { type: 'subscribed', streamId: 1 }
+    })
+
+    const packFrames: number[] = []
+    streams.subscribe(
+      MOBILE_WEB_BUNDLE_PACK_STREAM_METHOD,
+      { buildId: 'b1', streamId: 1, paths: ['index.html'], allowBrotli: true },
+      () => {},
+      { onPackStreamFrame: (frame) => packFrames.push(frame.seq) }
+    )
+    await Promise.resolve()
+    const packReqId = sent[1]!.id
+    streams.handleResponse({
+      id: packReqId,
+      ok: true,
+      streaming: true,
+      result: { type: 'start', streamId: 1, buildId: 'b1', assetCount: 1 }
+    })
+    streams.handleBinary(
+      encodeMobileWebBundlePackFrame({ streamId: 1, seq: 0, payload: new Uint8Array([1, 2]) })
+    )
+    streams.handleResponse({
+      id: packReqId,
+      ok: true,
+      streaming: true,
+      result: { type: 'end', streamId: 1, assetCount: 1, totalFrames: 1, totalWireBytes: 2 }
+    })
+
+    // Terminal binary output for streamId 1 must still reach terminalEvents after pack completion.
+    streams.handleBinary(
+      encodeTerminalStreamFrame({
+        opcode: TerminalStreamOpcode.Output,
+        streamId: 1,
+        seq: 1,
+        payload: bytesOf('ok')
+      })
+    )
+    expect(packFrames).toEqual([0])
+    expect(terminalEvents).toContainEqual(expect.objectContaining({ type: 'data', chunk: 'ok' }))
   })
 
   it('falls back to range/chunk reads when host refuses packStream as method_not_found', async () => {

@@ -284,10 +284,8 @@ export const MOBILE_WEB_BUNDLE_METHODS = [
     share: 'not-shared',
     callers: { phone: 'paired-desktop', teammate: 'refused' },
     params: MobileWebBundlePackStreamParamsSchema,
-    handler: async (params, ctx, emit) => {
-      const bundle = await requireBundle()
-      await runMobileWebBundlePackStream({ bundle, params, ctx, emit })
-    }
+    handler: (params, ctx, emit) =>
+      runMobileWebBundlePackStream({ loadBundle: requireBundle, params, ctx, emit })
   }),
   defineMethod({
     name: MOBILE_WEB_BUNDLE_PACK_STREAM_CANCEL_METHOD,

@@ -1,3 +1,4 @@
+import { WsInboundMessageQueue } from '../../../../src/shared/network/websocket/ws-inbound-message-queue'
 import {
   createPairedE2EEClientHandshake,
   PairedE2EEDowngradeError,
@@ -11,10 +12,7 @@ import {
 } from '../../../../src/shared/remote-runtime/relay/client/paired-e2ee-v2-physical-channel'
 import { inflateMobileCompressedFrame } from '../encryption/compressed-frame-inflate'
 import type { ConnectionLogEmitter } from '../../diagnostics/connection/connection-log-types'
-import {
-  websocketPayloadToUint8,
-  websocketPayloadToUint8SyncOrAsync
-} from '../encryption/websocket-payload-bytes'
+import { websocketPayloadToUint8SyncOrAsync } from '../encryption/websocket-payload-bytes'
 
 export type DirectSocketFramingEvents = {
   onReadyAccepted: () => void
@@ -175,30 +173,49 @@ function createLegacyFraming(args: Parameters<typeof createDirectSocketFraming>[
     }
   }
 
-  const handleInbound = async (raw: unknown): Promise<void> => {
+  const processInbound = (raw: unknown): void | Promise<void> => {
+    if (disposed) {
+      return
+    }
     if (typeof raw === 'string') {
       if (!authenticated) {
         handleHandshake(raw)
         return
       }
-      const plaintext = keyed && !disposed ? handshake.channel.openText(raw) : null
+      const plaintext = keyed ? handshake.channel.openText(raw) : null
       if (plaintext !== null) {
         events.onText(plaintext)
       }
       return
     }
-    if (!authenticated) {
+    if (!authenticated || !keyed) {
       return
     }
-    const bytes = await websocketPayloadToUint8(raw)
-    if (disposed || !bytes || !keyed) {
+    const decoded = websocketPayloadToUint8SyncOrAsync(raw)
+    if (decoded === null || decoded instanceof Uint8Array) {
+      const plaintext = decoded ? handshake.channel.openBinary(decoded) : null
+      if (plaintext) {
+        events.onBinary(plaintext)
+      }
       return
     }
-    const plaintext = handshake.channel.openBinary(bytes)
-    if (plaintext) {
-      events.onBinary(plaintext)
-    }
+    return decoded.then((bytes) => {
+      if (disposed || !bytes || !keyed) {
+        return
+      }
+      const plaintext = handshake.channel.openBinary(bytes)
+      if (plaintext) {
+        events.onBinary(plaintext)
+      }
+    })
   }
+
+  // Keep binary and text frames strictly FIFO even when binary decoding is async (e.g. Blob).
+  const inbound = new WsInboundMessageQueue(processInbound, (error) => {
+    if (!disposed) {
+      events.onProtocolError(error instanceof Error ? error : new Error(String(error)))
+    }
+  })
 
   return {
     start: () => {
@@ -206,10 +223,11 @@ function createLegacyFraming(args: Parameters<typeof createDirectSocketFraming>[
       args.emitLog('info', 'Sent e2ee_hello', 'Awaiting server e2ee_ready')
       keyed = true
     },
-    handleInbound: (raw: unknown) => void handleInbound(raw),
+    handleInbound: (raw: unknown) => void inbound.enqueue(raw),
     sendText,
     dispose: () => {
       disposed = true
+      inbound.dispose()
     }
   }
 }
